@@ -31,11 +31,23 @@
 
 	<div id="op_bup" class="opview opbox {% if not ls0 %}act{% endif %}">
 		<div id="u2err"></div>
-		<form method="post" enctype="multipart/form-data" accept-charset="utf-8" action="{{ url_suf }}">
+		<form id="bup_form" method="post" enctype="multipart/form-data" accept-charset="utf-8" action="{{ url_suf }}">
 			<input type="hidden" name="act" value="bput" />
-			<input type="file" name="f" multiple /><br />
-			<input type="submit" value="start upload">
+			<input type="file" id="bup_files" name="f" multiple /><br />
+			<input type="submit" id="bup_submit" value="start upload">
 		</form>
+		<div id="bup_progress" style="display:none; margin-top:10px;">
+			<div id="bup_status" style="margin-bottom:5px; font-weight:bold;"></div>
+			<div id="bup_fileinfo" style="margin-bottom:5px; font-size:0.9em;"></div>
+			<div style="width:100%; background:#333; height:20px; border-radius:10px; overflow:hidden;">
+				<div id="bup_bar" style="width:0%; height:100%; background:linear-gradient(90deg, #09d, #4b0); transition:width 0.1s;"></div>
+			</div>
+			<div id="bup_percent" style="text-align:center; margin-top:5px; font-size:0.9em;"></div>
+			<div id="bup_stats" style="text-align:center; margin-top:5px; font-size:0.9em; color:#888;">
+				<span id="bup_speed"></span> | <span id="bup_eta"></span> | <span id="bup_remaining"></span>
+			</div>
+		</div>
+		<div id="bup_result" style="display:none; margin-top:10px; padding:10px; border-radius:5px;"></div>
 		<a id="bbsw" href="?b=u" rel="nofollow"><br />switch to basic browser</a>
 	</div>
 
@@ -162,6 +174,501 @@
 		jsldp("J_BBX","baguettebox");
 		jsldp("J_BRW","browser");
 		jsldp("J_U2K","up2k");
+	</script>
+	<script>
+		(function() {
+			var CONFIG = {
+				MAX_RETRIES: 3,
+				RETRY_DELAY_BASE: 1000,
+				RETRY_HTTP_CODES: [0, 408, 500, 502, 503, 504],
+				SPEED_SMOOTHING_FACTOR: 0.3,
+				MIN_SPEED_SAMPLES: 3,
+				PROGRESS_UPDATE_MIN_INTERVAL: 50,
+				TIMEOUT: 300000
+			};
+
+			var UI = {
+				progressDiv: null,
+				progressBar: null,
+				progressPercent: null,
+				progressSpeed: null,
+				progressEta: null,
+				progressRemaining: null,
+				progressStatus: null,
+				progressFileinfo: null,
+				resultDiv: null,
+				form: null,
+				submitBtn: null,
+				fileInput: null
+			};
+
+			var uploadState = {
+				currentFiles: [],
+				currentFileIndex: 0,
+				totalFilesSize: 0,
+				isUploading: false,
+				shouldCancel: false
+			};
+
+			var progressTracker = {
+				lastUpdateTime: 0,
+				lastLoadedBytes: 0,
+				smoothedSpeed: 0,
+				speedSamples: [],
+				uploadStartTime: 0
+			};
+
+			function formatSize(bytes) {
+				if (bytes === 0) return '0 B';
+				var k = 1024,
+					sizes = ['B', 'KB', 'MB', 'GB', 'TB'],
+					i = Math.floor(Math.log(bytes) / Math.log(k));
+				return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+			}
+
+			function formatSpeed(bytesPerSec) {
+				if (bytesPerSec === 0) return '0 B/s';
+				var k = 1024,
+					sizes = ['B/s', 'KB/s', 'MB/s', 'GB/s'],
+					i = Math.floor(Math.log(bytesPerSec) / Math.log(k));
+				return parseFloat((bytesPerSec / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+			}
+
+			function formatDuration(seconds) {
+				if (!isFinite(seconds) || seconds < 0) return '--:--';
+				
+				seconds = Math.ceil(seconds);
+				
+				if (seconds < 60) {
+					return seconds + 's';
+				} else if (seconds < 3600) {
+					var mins = Math.floor(seconds / 60);
+					var secs = seconds % 60;
+					return mins + 'm ' + secs + 's';
+				} else {
+					var hours = Math.floor(seconds / 3600);
+					var mins = Math.floor((seconds % 3600) / 60);
+					return hours + 'h ' + mins + 'm';
+				}
+			}
+
+			function initProgressTracker() {
+				progressTracker = {
+					lastUpdateTime: Date.now(),
+					lastLoadedBytes: 0,
+					smoothedSpeed: 0,
+					speedSamples: [],
+					uploadStartTime: Date.now()
+				};
+			}
+
+			function calculateSpeed(loadedBytes, totalBytes) {
+				var now = Date.now();
+				var timeDiff = (now - progressTracker.lastUpdateTime) / 1000;
+				
+				if (timeDiff <= 0) {
+					return progressTracker.smoothedSpeed;
+				}
+
+				var bytesDiff = loadedBytes - progressTracker.lastLoadedBytes;
+				var instantSpeed = bytesDiff / timeDiff;
+
+				progressTracker.speedSamples.push(instantSpeed);
+				if (progressTracker.speedSamples.length > 10) {
+					progressTracker.speedSamples.shift();
+				}
+
+				if (progressTracker.speedSamples.length >= CONFIG.MIN_SPEED_SAMPLES) {
+					var avgSpeed = progressTracker.speedSamples.reduce(function(a, b) { return a + b; }, 0) / 
+					               progressTracker.speedSamples.length;
+					
+					if (progressTracker.smoothedSpeed === 0) {
+						progressTracker.smoothedSpeed = avgSpeed;
+					} else {
+						progressTracker.smoothedSpeed = 
+							CONFIG.SPEED_SMOOTHING_FACTOR * avgSpeed + 
+							(1 - CONFIG.SPEED_SMOOTHING_FACTOR) * progressTracker.smoothedSpeed;
+					}
+				}
+
+				progressTracker.lastUpdateTime = now;
+				progressTracker.lastLoadedBytes = loadedBytes;
+
+				return progressTracker.smoothedSpeed;
+			}
+
+			function calculateETA(loadedBytes, totalBytes, speed) {
+				if (speed <= 0 || loadedBytes <= 0) {
+					return Infinity;
+				}
+				var remainingBytes = totalBytes - loadedBytes;
+				return remainingBytes / speed;
+			}
+
+			function showProgress(show) {
+				if (UI.progressDiv) {
+					UI.progressDiv.style.display = show ? 'block' : 'none';
+				}
+			}
+
+			function showResult(success, message) {
+				if (UI.resultDiv) {
+					UI.resultDiv.style.display = 'block';
+					UI.resultDiv.style.background = success ? '#050' : '#500';
+					UI.resultDiv.style.color = '#fff';
+					UI.resultDiv.innerHTML = message;
+				}
+			}
+
+			function hideResult() {
+				if (UI.resultDiv) {
+					UI.resultDiv.style.display = 'none';
+				}
+			}
+
+			function updateProgress(loaded, total, forceUpdate) {
+				if (!UI.progressBar || !UI.progressPercent) return;
+				
+				var now = Date.now();
+				if (!forceUpdate && now - progressTracker.lastUpdateTime < CONFIG.PROGRESS_UPDATE_MIN_INTERVAL) {
+					return;
+				}
+
+				var percent = total > 0 ? (loaded / total * 100) : 0;
+				UI.progressBar.style.width = percent + '%';
+				UI.progressPercent.textContent = percent.toFixed(1) + '%';
+				
+				var speed = calculateSpeed(loaded, total);
+				var eta = calculateETA(loaded, total, speed);
+				
+				if (UI.progressSpeed) {
+					UI.progressSpeed.textContent = formatSpeed(speed);
+				}
+				
+				if (UI.progressEta) {
+					UI.progressEta.textContent = 'ETA: ' + formatDuration(eta);
+				}
+			}
+
+			function setStatus(text) {
+				if (UI.progressStatus) {
+					UI.progressStatus.textContent = text;
+				}
+			}
+
+			function setFileinfo(text) {
+				if (UI.progressFileinfo) {
+					UI.progressFileinfo.textContent = text;
+				}
+			}
+
+			function updateRemainingFiles() {
+				if (UI.progressRemaining) {
+					var remaining = uploadState.currentFiles.length - uploadState.currentFileIndex - 1;
+					UI.progressRemaining.textContent = 
+						'File ' + (uploadState.currentFileIndex + 1) + 
+						'/' + uploadState.currentFiles.length + 
+						(remaining > 0 ? ' (' + remaining + ' remaining)' : '');
+				}
+			}
+
+			function setFormEnabled(enabled) {
+				if (UI.submitBtn) {
+					UI.submitBtn.disabled = !enabled;
+					UI.submitBtn.value = enabled ? 'start upload' : 'uploading...';
+				}
+				if (UI.fileInput) {
+					UI.fileInput.disabled = !enabled;
+				}
+			}
+
+			function isRetryableError(status, responseText) {
+				if (CONFIG.RETRY_HTTP_CODES.indexOf(status) !== -1) {
+					return true;
+				}
+				
+				if (status >= 500 && status < 600) {
+					return true;
+				}
+				
+				if (status === 200 && responseText) {
+					var lowerText = responseText.toLowerCase();
+					if (lowerText.indexOf('error') !== -1 || 
+					    lowerText.indexOf('timeout') !== -1 ||
+					    lowerText.indexOf('failed') !== -1) {
+						return true;
+					}
+				}
+				
+				return false;
+			}
+
+			function shouldRetryImmediately(status) {
+				return status === 0 || status === 408 || status === 503;
+			}
+
+			function uploadFile(file, formAction, callback) {
+				var currentRetry = 0;
+				var isAborted = false;
+				var currentXhr = null;
+
+				function createFormData() {
+					var formData = new FormData();
+					formData.append('act', 'bput');
+					formData.append('f', file);
+					return formData;
+				}
+
+				function doUpload() {
+					if (isAborted || uploadState.shouldCancel) {
+						callback(new Error('Upload cancelled'), null);
+						return;
+					}
+
+					var xhr = new XMLHttpRequest();
+					currentXhr = xhr;
+					var formData = createFormData();
+
+					initProgressTracker();
+
+					setStatus('Uploading: ' + file.name);
+					setFileinfo(
+						'Size: ' + formatSize(file.size) + 
+						' | Retry: ' + currentRetry + '/' + CONFIG.MAX_RETRIES
+					);
+					updateProgress(0, file.size, true);
+					updateRemainingFiles();
+
+					xhr.upload.onprogress = function(e) {
+						if (e.lengthComputable && !isAborted) {
+							updateProgress(e.loaded, e.total);
+						}
+					};
+
+					xhr.onload = function() {
+						if (isAborted) return;
+						
+						var status = xhr.status;
+						var responseText = xhr.responseText || '';
+						
+						if (status === 200) {
+							var lowerText = responseText.toLowerCase();
+							if (lowerText.indexOf('error') === -1 && 
+							    lowerText.indexOf('ERR') === -1 &&
+							    lowerText.indexOf('failed') === -1) {
+								updateProgress(file.size, file.size, true);
+								callback(null, xhr);
+								return;
+							}
+						}
+						
+						if (isRetryableError(status, responseText) && currentRetry < CONFIG.MAX_RETRIES) {
+							currentRetry++;
+							var delay = shouldRetryImmediately(status) ? 0 : CONFIG.RETRY_DELAY_BASE * currentRetry;
+							
+							setFileinfo(
+								'Size: ' + formatSize(file.size) + 
+								' | Retry: ' + currentRetry + '/' + CONFIG.MAX_RETRIES +
+								' - ' + (delay > 0 ? 'retrying in ' + delay + 'ms...' : 'retrying now...')
+							);
+							
+							console.log('Retry ' + currentRetry + ' for file: ' + file.name + ', status: ' + status);
+							
+							setTimeout(function() {
+								doUpload();
+							}, delay);
+						} else {
+							var errorMsg;
+							if (status === 0) {
+								errorMsg = 'Network error (connection lost)';
+							} else if (status === 403) {
+								errorMsg = 'Access denied (no permission to upload)';
+							} else if (status === 404) {
+								errorMsg = 'Target folder not found';
+							} else if (status >= 500) {
+								errorMsg = 'Server error (' + status + ')';
+							} else {
+								errorMsg = 'Upload failed (HTTP ' + status + ')';
+								if (responseText && responseText.length < 200) {
+									errorMsg += ': ' + responseText;
+								}
+							}
+							callback(new Error(errorMsg), xhr);
+						}
+					};
+
+					xhr.onerror = function() {
+						if (isAborted) return;
+						
+						console.log('XHR error for file: ' + file.name);
+						
+						if (currentRetry < CONFIG.MAX_RETRIES) {
+							currentRetry++;
+							var delay = CONFIG.RETRY_DELAY_BASE * currentRetry;
+							
+							setFileinfo(
+								'Size: ' + formatSize(file.size) + 
+								' | Retry: ' + currentRetry + '/' + CONFIG.MAX_RETRIES +
+								' - network error, retrying in ' + delay + 'ms...'
+							);
+							
+							setTimeout(function() {
+								doUpload();
+							}, delay);
+						} else {
+							callback(new Error('Network error after ' + CONFIG.MAX_RETRIES + ' retries'), xhr);
+						}
+					};
+
+					xhr.ontimeout = function() {
+						if (isAborted) return;
+						
+						console.log('XHR timeout for file: ' + file.name);
+						
+						if (currentRetry < CONFIG.MAX_RETRIES) {
+							currentRetry++;
+							var delay = CONFIG.RETRY_DELAY_BASE * currentRetry;
+							
+							setFileinfo(
+								'Size: ' + formatSize(file.size) + 
+								' | Retry: ' + currentRetry + '/' + CONFIG.MAX_RETRIES +
+								' - timeout, retrying in ' + delay + 'ms...'
+							);
+							
+							setTimeout(function() {
+								doUpload();
+							}, delay);
+						} else {
+							callback(new Error('Timeout after ' + CONFIG.MAX_RETRIES + ' retries'), xhr);
+						}
+					};
+
+					xhr.open('POST', formAction, true);
+					xhr.timeout = CONFIG.TIMEOUT;
+					xhr.send(formData);
+				}
+
+				doUpload();
+
+				return {
+					abort: function() {
+						isAborted = true;
+						if (currentXhr) {
+							currentXhr.abort();
+						}
+					}
+				};
+			}
+
+			function uploadNextFile(formAction) {
+				if (uploadState.shouldCancel) {
+					showProgress(false);
+					showResult(false, 'Upload cancelled by user');
+					setFormEnabled(true);
+					uploadState.isUploading = false;
+					return;
+				}
+
+				if (uploadState.currentFileIndex >= uploadState.currentFiles.length) {
+					showProgress(false);
+					showResult(
+						true, 
+						'All files uploaded successfully! (' + 
+						uploadState.currentFiles.length + ' file(s), ' + 
+						formatSize(uploadState.totalFilesSize) + ')'
+					);
+					setFormEnabled(true);
+					uploadState.isUploading = false;
+					return;
+				}
+				
+				var file = uploadState.currentFiles[uploadState.currentFileIndex];
+				updateRemainingFiles();
+				
+				uploadFile(file, formAction, function(err, xhr) {
+					if (err) {
+						showProgress(false);
+						showResult(false, 'Upload failed for "' + file.name + '": ' + err.message);
+						setFormEnabled(true);
+						uploadState.isUploading = false;
+					} else {
+						uploadState.currentFileIndex++;
+						uploadNextFile(formAction);
+					}
+				});
+			}
+
+			function initUIElements() {
+				UI.form = document.getElementById('bup_form');
+				UI.submitBtn = document.getElementById('bup_submit');
+				UI.fileInput = document.getElementById('bup_files');
+				UI.progressDiv = document.getElementById('bup_progress');
+				UI.progressBar = document.getElementById('bup_bar');
+				UI.progressPercent = document.getElementById('bup_percent');
+				UI.progressSpeed = document.getElementById('bup_speed');
+				UI.progressEta = document.getElementById('bup_eta');
+				UI.progressRemaining = document.getElementById('bup_remaining');
+				UI.progressStatus = document.getElementById('bup_status');
+				UI.progressFileinfo = document.getElementById('bup_fileinfo');
+				UI.resultDiv = document.getElementById('bup_result');
+			}
+
+			function initBupUpload() {
+				initUIElements();
+				
+				if (!UI.form || !UI.submitBtn || !UI.fileInput) {
+					console.log('Basic upload form not found');
+					return;
+				}
+				
+				UI.form.addEventListener('submit', function(e) {
+					e.preventDefault();
+					
+					if (!UI.fileInput.files || UI.fileInput.files.length === 0) {
+						showResult(false, 'Please select at least one file to upload.');
+						return;
+					}
+					
+					if (uploadState.isUploading) {
+						console.log('Upload already in progress');
+						return;
+					}
+					
+					uploadState.isUploading = true;
+					uploadState.shouldCancel = false;
+					
+					hideResult();
+					showProgress(true);
+					setFormEnabled(false);
+					
+					uploadState.currentFiles = Array.from(UI.fileInput.files);
+					uploadState.currentFileIndex = 0;
+					uploadState.totalFilesSize = 0;
+					
+					for (var i = 0; i < uploadState.currentFiles.length; i++) {
+						uploadState.totalFilesSize += uploadState.currentFiles[i].size;
+					}
+					
+					setStatus('Preparing upload...');
+					setFileinfo(
+						'Total: ' + uploadState.currentFiles.length + ' file(s), ' + 
+						formatSize(uploadState.totalFilesSize)
+					);
+					
+					var formAction = UI.form.action || window.location.href;
+					
+					setTimeout(function() {
+						uploadNextFile(formAction);
+					}, 100);
+				});
+			}
+
+			if (document.readyState === 'loading') {
+				document.addEventListener('DOMContentLoaded', initBupUpload);
+			} else {
+				initBupUpload();
+			}
+		})();
 	</script>
 </body>
 </html>
