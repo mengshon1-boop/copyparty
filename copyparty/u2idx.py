@@ -454,15 +454,16 @@ class U2idx(object):
                     continue
 
                 rp = quotep(vp)
+                ap = absreal(os.path.join(ptop, rd, fn))
+                try:
+                    st = bos.stat(ap)
+                except:
+                    continue
+
                 if not fk:
                     suf = ""
                 else:
-                    try:
-                        ap = absreal(os.path.join(ptop, rd, fn))
-                        ino = 0 if ANYWIN or fk_alg == 2 else bos.stat(ap).st_ino
-                    except:
-                        continue
-
+                    ino = 0 if ANYWIN or fk_alg == 2 else st.st_ino
                     suf = "?k=" + gen_filekey(
                         fk_alg,
                         self.args.fk_salt,
