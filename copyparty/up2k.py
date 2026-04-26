@@ -4152,26 +4152,62 @@ class Up2k(object):
         rm_up: bool,
         unpost: bool,
     ) -> str:
-        n_files = 0
-        ok = {}
-        ng = {}
+        results = []
+        total_files = 0
         for vp in vpaths:
             if lim and lim[0] <= 0:
                 self.log("hit delete limit of {} files".format(lim[1]), 3)
                 break
 
-            a, b, c = self._handle_rm(uname, ip, vp, lim, rm_up, unpost)
-            n_files += a
-            for k in b:
-                ok[k] = 1
-            for k in c:
-                ng[k] = 1
+            try:
+                n_files, ok_folders, ng_folders = self._handle_rm(
+                    uname, ip, vp, lim, rm_up, unpost
+                )
+                total_files += n_files
+                results.append({
+                    "path": vp,
+                    "success": True,
+                    "error": None,
+                    "files_deleted": n_files,
+                    "folders_ok": len(ok_folders),
+                    "folders_ng": len(ng_folders),
+                })
+            except Pebkac as e:
+                results.append({
+                    "path": vp,
+                    "success": False,
+                    "error": str(e),
+                    "files_deleted": 0,
+                    "folders_ok": 0,
+                    "folders_ng": 0,
+                })
+            except Exception as e:
+                results.append({
+                    "path": vp,
+                    "success": False,
+                    "error": str(e),
+                    "files_deleted": 0,
+                    "folders_ok": 0,
+                    "folders_ng": 0,
+                })
 
-        ng = {k: 1 for k in ng if k not in ok}
-        iok = len(ok)
-        ing = len(ng)
+        success_count = sum(1 for r in results if r["success"])
+        error_count = len(results) - success_count
+        total_folders_ok = sum(r["folders_ok"] for r in results)
+        total_folders_ng = sum(r["folders_ng"] for r in results)
 
-        return "deleted {} files (and {}/{} folders)".format(n_files, iok, iok + ing)
+        response = {
+            "success": error_count == 0,
+            "total": len(results),
+            "success_count": success_count,
+            "error_count": error_count,
+            "files_deleted": total_files,
+            "folders_ok": total_folders_ok,
+            "folders_ng": total_folders_ng,
+            "items": results,
+        }
+
+        return json.dumps(response, ensure_ascii=False)
 
     def _handle_rm(
         self, uname: str, ip: str, vpath: str, lim: list[int], rm_up: bool, unpost: bool
@@ -4367,6 +4403,30 @@ class Up2k(object):
         return n_files, ok + ok2, ng + ng2
 
     def handle_cp(self, abrt: str, uname: str, ip: str, svp: str, dvp: str) -> str:
+        try:
+            return self._handle_cp_internal(abrt, uname, ip, svp, dvp)
+        except Pebkac as e:
+            response = {
+                "success": False,
+                "source": svp,
+                "destination": dvp,
+                "error": str(e),
+                "files_processed": 0,
+            }
+            return json.dumps(response, ensure_ascii=False)
+        except Exception as e:
+            response = {
+                "success": False,
+                "source": svp,
+                "destination": dvp,
+                "error": str(e),
+                "files_processed": 0,
+            }
+            return json.dumps(response, ensure_ascii=False)
+
+    def _handle_cp_internal(
+        self, abrt: str, uname: str, ip: str, svp: str, dvp: str
+    ) -> str:
         if svp == dvp or dvp.startswith(svp + "/"):
             raise Pebkac(400, "cp: cannot copy parent into subfolder")
 
@@ -4381,7 +4441,9 @@ class Up2k(object):
         if "bcasechk" in svn.flags and not svn.casechk(srem, False):
             raise Pebkac(400, "file does not exist case-sensitively")
 
+        files_count = 0
         if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            files_count = 1
             self.fika = "c"
             with self.mutex:
                 try:
@@ -4389,46 +4451,51 @@ class Up2k(object):
                 finally:
                     for v in curs:
                         v.connection.commit()
+        elif stat.S_ISDIR(st.st_mode):
+            permsets = [[True, False]]
+            scandir = not self.args.no_scandir
 
-                return ret
+            dots = 1 if uname in dvn.axs.udot else 2
 
-        if not stat.S_ISDIR(st.st_mode):
-            raise Pebkac(400, "cannot copy type-0%o file" % (st.st_mode,))
+            g = svn.walk("", srem, [], uname, permsets, dots, scandir, True)
+            for dbv, vrem, _, atop, files, rd, vd in g:
+                files_count += len(files)
 
-        permsets = [[True, False]]
-        scandir = not self.args.no_scandir
+            g = svn.walk("", srem, [], uname, permsets, dots, scandir, True)
+            self.fika = "c"
+            with self.mutex:
+                try:
+                    for dbv, vrem, _, atop, files, rd, vd in g:
+                        for fn in files:
+                            self.db_act = self.vol_act[dbv.realpath] = time.time()
+                            svpf = "/".join(x for x in [dbv.vpath, vrem, fn[0]] if x)
+                            if not svpf.startswith(svp + "/"):
+                                self.log(min_ex(), 1)
+                                t = "cp: bug at %r, top %r%s"
+                                raise Pebkac(500, t % (svpf, svp, SEESLOG))
 
-        # if user can see dotfiles in target volume, only include
-        # dots from source vols where user also has the dot perm
-        dots = 1 if uname in dvn.axs.udot else 2
+                            dvpf = dvp + svpf[len(svp) :]
+                            self._cp_file(uname, ip, svpf, dvpf, curs)
+                            if abrt and abrt == self.abrt_key:
+                                raise Pebkac(400, "filecopy aborted by http-api")
 
-        # don't use svn_dbv; would skip subvols due to _ls `if not rem:`
-        g = svn.walk("", srem, [], uname, permsets, dots, scandir, True)
-        self.fika = "c"
-        with self.mutex:
-            try:
-                for dbv, vrem, _, atop, files, rd, vd in g:
-                    for fn in files:
-                        self.db_act = self.vol_act[dbv.realpath] = time.time()
-                        svpf = "/".join(x for x in [dbv.vpath, vrem, fn[0]] if x)
-                        if not svpf.startswith(svp + "/"):  # assert
-                            self.log(min_ex(), 1)
-                            t = "cp: bug at %r, top %r%s"
-                            raise Pebkac(500, t % (svpf, svp, SEESLOG))
-
-                        dvpf = dvp + svpf[len(svp) :]
-                        self._cp_file(uname, ip, svpf, dvpf, curs)
-                        if abrt and abrt == self.abrt_key:
-                            raise Pebkac(400, "filecopy aborted by http-api")
-
+                        for v in curs:
+                            v.connection.commit()
+                        curs.clear()
+                finally:
                     for v in curs:
                         v.connection.commit()
-                    curs.clear()
-            finally:
-                for v in curs:
-                    v.connection.commit()
+        else:
+            raise Pebkac(400, "cannot copy type-0%o file" % (st.st_mode,))
 
-        return "k"
+        response = {
+            "success": True,
+            "source": svp,
+            "destination": dvp,
+            "error": None,
+            "files_processed": files_count,
+        }
+        return json.dumps(response, ensure_ascii=False)
 
     def _cp_file(
         self, uname: str, ip: str, svp: str, dvp: str, curs: set["sqlite3.Cursor"]
@@ -4593,6 +4660,30 @@ class Up2k(object):
         return "k"
 
     def handle_mv(self, abrt: str, uname: str, ip: str, svp: str, dvp: str) -> str:
+        try:
+            return self._handle_mv_internal(abrt, uname, ip, svp, dvp)
+        except Pebkac as e:
+            response = {
+                "success": False,
+                "source": svp,
+                "destination": dvp,
+                "error": str(e),
+                "files_processed": 0,
+            }
+            return json.dumps(response, ensure_ascii=False)
+        except Exception as e:
+            response = {
+                "success": False,
+                "source": svp,
+                "destination": dvp,
+                "error": str(e),
+                "files_processed": 0,
+            }
+            return json.dumps(response, ensure_ascii=False)
+
+    def _handle_mv_internal(
+        self, abrt: str, uname: str, ip: str, svp: str, dvp: str
+    ) -> str:
         if svp == dvp or dvp.startswith(svp + "/"):
             raise Pebkac(400, "mv: cannot move parent into subfolder")
 
@@ -4609,7 +4700,9 @@ class Up2k(object):
         if "bcasechk" in svn.flags and not svn.casechk(srem, False):
             raise Pebkac(400, "file does not exist case-sensitively")
 
+        files_count = 0
         if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            files_count = 1
             self.fika = "m"
             with self.mutex:
                 try:
@@ -4617,72 +4710,74 @@ class Up2k(object):
                 finally:
                     for v in curs:
                         v.connection.commit()
+        elif stat.S_ISDIR(st.st_mode):
+            permsets = [[True, False, True]]
+            scandir = not self.args.no_scandir
 
-                return ret
+            g = svn.walk("", srem, [], uname, permsets, 2, scandir, True)
+            for dbv, vrem, _, atop, files, rd, vd in g:
+                if dbv != jail:
+                    raise Pebkac(400, "mv: source folder contains other volumes")
+                files_count += len(files)
 
-        if not stat.S_ISDIR(st.st_mode):
-            raise Pebkac(400, "cannot move type-0%o file" % (st.st_mode,))
+            g = svn.walk("", srem, [], uname, permsets, 2, scandir, True)
+            self.fika = "m"
+            with self.mutex:
+                try:
+                    for dbv, vrem, _, atop, files, rd, vd in g:
+                        if dbv != jail:
+                            raise Pebkac(400, "mv: source folder contains other volumes")
 
-        permsets = [[True, False, True]]
-        scandir = not self.args.no_scandir
+                        for fn in files:
+                            self.db_act = self.vol_act[dbv.realpath] = time.time()
+                            svpf = "/".join(x for x in [dbv.vpath, vrem, fn[0]] if x)
+                            if not svpf.startswith(svp + "/"):
+                                self.log(min_ex(), 1)
+                                t = "mv: bug at %r, top %r%s"
+                                raise Pebkac(500, t % (svpf, svp, SEESLOG))
 
-        # following symlinks is too scary
-        g = svn.walk("", srem, [], uname, permsets, 2, scandir, True)
-        for dbv, vrem, _, atop, files, rd, vd in g:
-            if dbv != jail:
-                # fail early (prevent partial moves)
-                raise Pebkac(400, "mv: source folder contains other volumes")
+                            dvpf = dvp + svpf[len(svp) :]
+                            self._mv_file(uname, ip, svpf, dvpf, curs)
+                            if abrt and abrt == self.abrt_key:
+                                raise Pebkac(400, "filemove aborted by http-api")
 
-        g = svn.walk("", srem, [], uname, permsets, 2, scandir, True)
-        self.fika = "m"
-        with self.mutex:
-            try:
-                for dbv, vrem, _, atop, files, rd, vd in g:
-                    if dbv != jail:
-                        # the actual check (avoid toctou)
-                        raise Pebkac(400, "mv: source folder contains other volumes")
-
-                    for fn in files:
-                        self.db_act = self.vol_act[dbv.realpath] = time.time()
-                        svpf = "/".join(x for x in [dbv.vpath, vrem, fn[0]] if x)
-                        if not svpf.startswith(svp + "/"):  # assert
-                            self.log(min_ex(), 1)
-                            t = "mv: bug at %r, top %r%s"
-                            raise Pebkac(500, t % (svpf, svp, SEESLOG))
-
-                        dvpf = dvp + svpf[len(svp) :]
-                        self._mv_file(uname, ip, svpf, dvpf, curs)
-                        if abrt and abrt == self.abrt_key:
-                            raise Pebkac(400, "filemove aborted by http-api")
-
+                        for v in curs:
+                            v.connection.commit()
+                        curs.clear()
+                finally:
                     for v in curs:
                         v.connection.commit()
-                    curs.clear()
-            finally:
-                for v in curs:
-                    v.connection.commit()
 
-        rm_ok, rm_ng = rmdirs(self.log_func, scandir, True, sabs, 1)
+            rm_ok, rm_ng = rmdirs(self.log_func, scandir, True, sabs, 1)
 
-        for zsl in (rm_ok, rm_ng):
-            for ap in reversed(zsl):
-                if not ap.startswith(sabs):
-                    self.log(min_ex(), 1)
-                    t = "mv_d: bug at %r, top %r%s"
-                    raise Pebkac(500, t % (ap, sabs, SEESLOG))
+            for zsl in (rm_ok, rm_ng):
+                for ap in reversed(zsl):
+                    if not ap.startswith(sabs):
+                        self.log(min_ex(), 1)
+                        t = "mv_d: bug at %r, top %r%s"
+                        raise Pebkac(500, t % (ap, sabs, SEESLOG))
 
-                rem = ap[len(sabs) :].replace(os.sep, "/").lstrip("/")
-                vp = vjoin(dvp, rem)
-                try:
-                    dvn, drem = self.vfs.get(vp, uname, False, True)
-                    dap = dvn.canonical(drem)
-                    bos.mkdir(dap, dvn.flags["chmod_d"])
-                    if "chown" in dvn.flags:
-                        bos.chown(dap, dvn.flags["uid"], dvn.flags["gid"])
-                except:
-                    pass
+                    rem = ap[len(sabs) :].replace(os.sep, "/").lstrip("/")
+                    vp = vjoin(dvp, rem)
+                    try:
+                        dvn, drem = self.vfs.get(vp, uname, False, True)
+                        dap = dvn.canonical(drem)
+                        bos.mkdir(dap, dvn.flags["chmod_d"])
+                        if "chown" in dvn.flags:
+                            bos.chown(dap, dvn.flags["uid"], dvn.flags["gid"])
+                    except:
+                        pass
+        else:
+            raise Pebkac(400, "cannot move type-0%o file" % (st.st_mode,))
 
-        return "k"
+        response = {
+            "success": True,
+            "source": svp,
+            "destination": dvp,
+            "error": None,
+            "files_processed": files_count,
+        }
+        return json.dumps(response, ensure_ascii=False)
 
     def _mv_file(
         self, uname: str, ip: str, svp: str, dvp: str, curs: set["sqlite3.Cursor"]

@@ -4560,7 +4560,8 @@ var fileman = (function () {
 	r.delete = function (e) {
 		var sel = msel.getsel(),
 			sn = ++r.sn,
-			vps = [];
+			vps = [],
+			results = [];
 
 		for (var a = 0; a < sel.length; a++)
 			vps.push(sel[a].vp);
@@ -4573,37 +4574,138 @@ var fileman = (function () {
 		if (clgot(bdel, 'hide'))
 			return toast.err(3, L.fd_eperm);
 
+		function show_delete_summary() {
+			var success_count = 0,
+				error_count = 0,
+				success_items = [],
+				error_items = [];
+
+			for (var a = 0; a < results.length; a++) {
+				var r = results[a];
+				if (r.success) {
+					success_count++;
+					success_items.push(r);
+				} else {
+					error_count++;
+					error_items.push(r);
+				}
+			}
+
+			var total_files = 0,
+				total_folders = 0;
+			for (var a = 0; a < success_items.length; a++) {
+				var item = success_items[a];
+				if (item.data) {
+					total_files += item.data.files_deleted || 0;
+					total_folders += item.data.folders_ok || 0;
+				}
+			}
+
+			var msg = [];
+			if (success_count > 0) {
+				var s = '✅ ' + success_count + ' 项删除成功';
+				if (total_files > 0)
+					s += ' (共 ' + total_files + ' 个文件)';
+				if (total_folders > 0)
+					s += ' (' + total_folders + ' 个文件夹)';
+				msg.push(s);
+			}
+
+			if (error_count > 0) {
+				msg.push('❌ ' + error_count + ' 项删除失败:');
+				for (var a = 0; a < error_items.length; a++) {
+					var err = error_items[a];
+					var err_msg = err.error || '未知错误';
+					msg.push('  • ' + esc(err.path) + ': ' + esc(err_msg));
+				}
+			}
+
+			var full_msg = msg.join('\n');
+			if (error_count === 0) {
+				toast.ok(5, full_msg);
+			} else if (success_count === 0) {
+				toast.err(9, full_msg);
+			} else {
+				toast.show('warn', 0, full_msg, 'y');
+			}
+
+			treectl.goto();
+		}
+
+		function parse_delete_response(responseText, current_vp) {
+			try {
+				var data = JSON.parse(responseText);
+				if (typeof data.success === 'boolean') {
+					return {
+						success: data.success,
+						path: current_vp,
+						error: data.error,
+						data: data
+					};
+				}
+			} catch (e) { }
+
+			if (responseText.indexOf('deleted 0 files (and 0') + 1) {
+				return {
+					success: false,
+					path: current_vp,
+					error: L.fd_none,
+					is_xbd: true
+				};
+			}
+
+			return {
+				success: true,
+				path: current_vp,
+				error: null,
+				data: null
+			};
+		}
+
 		function deleter(err) {
 			var xhr = new XHR(),
 				vp = vps.shift();
 
 			if (!vp) {
-				if (err !== 'xbd')
+				if (results.length > 0) {
+					show_delete_summary();
+				} else if (err !== 'xbd') {
 					toast.ok(2, L.fd_ok);
-
-				treectl.goto();
+					treectl.goto();
+				}
 				return;
 			}
 			toast.show('inf r', 0, esc(L.fd_busy.format(vps.length + 1, vp)), 'r');
 
 			xhr.open('POST', vp + '?delete', true);
+			xhr.vp = vp;
 			xhr.onload = xhr.onerror = delete_cb;
 			xhr.send();
 		}
 		function delete_cb() {
+			var current_vp = this.vp;
+
 			if (this.status !== 200) {
 				var msg = unpre(this.responseText);
-				toast.err(9, L.fd_err + msg);
+				results.push({
+					success: false,
+					path: current_vp,
+					error: msg
+				});
+				deleter();
 				return;
 			}
 			if (r.sn != sn)
 				return modal.confirm('WARNING: the delete was aborted');
 
-			if (this.responseText.indexOf('deleted 0 files (and 0') + 1) {
-				toast.err(9, L.fd_none);
-				return deleter('xbd');
+			var result = parse_delete_response(this.responseText, current_vp);
+			results.push(result);
+
+			if (result.is_xbd) {
+				deleter('xbd');
+			} else {
+				deleter();
 			}
-			deleter();
 		}
 
 		var asks = r.qdel ? 1 : 2;
@@ -4821,6 +4923,7 @@ var fileman = (function () {
 			sn = ++r.sn,
 			ui = false,
 			f = [],
+			results = [],
 			indir = [],
 			srcdir = vsplit(r.clip[0])[0],
 			links = QSA('#files tbody td:nth-child(2) a');
@@ -4847,12 +4950,108 @@ var fileman = (function () {
 			html.push('<tr' + (!t.ok ? ' class="ng"' : '') + '><td><input type="text" id="rn_new_' + a + '" value="' + esc(t.dst) + '" /></td><td><input type="text" id="rn_old_' + a + '" value="' + esc(t.dst) + '" readonly /></td></tr>');
 		}
 
+		function show_paste_summary() {
+			var success_count = 0,
+				error_count = 0,
+				success_items = [],
+				error_items = [];
+
+			for (var a = 0; a < results.length; a++) {
+				var r = results[a];
+				if (r.success) {
+					success_count++;
+					success_items.push(r);
+				} else {
+					error_count++;
+					error_items.push(r);
+				}
+			}
+
+			var total_files = 0;
+			for (var a = 0; a < success_items.length; a++) {
+				var item = success_items[a];
+				if (item.data) {
+					total_files += item.data.files_processed || 0;
+				}
+			}
+
+			var op_name = r.ccp ? '复制' : '移动';
+			var msg = [];
+			if (success_count > 0) {
+				var s = '✅ ' + success_count + ' 项' + op_name + '成功';
+				if (total_files > 0)
+					s += ' (共 ' + total_files + ' 个文件)';
+				msg.push(s);
+			}
+
+			if (error_count > 0) {
+				msg.push('❌ ' + error_count + ' 项' + op_name + '失败:');
+				for (var a = 0; a < error_items.length; a++) {
+					var err = error_items[a];
+					var err_msg = err.error || '未知错误';
+					msg.push('  • ' + esc(err.source) + ' → ' + esc(err.destination) + ': ' + esc(err_msg));
+				}
+			}
+
+			var full_msg = msg.join('\n');
+			if (error_count === 0) {
+				toast.ok(5, full_msg);
+			} else if (success_count === 0) {
+				toast.err(9, full_msg);
+			} else {
+				toast.show('warn', 0, full_msg, 'y');
+			}
+
+			treectl.goto();
+			r.tx(srcdir);
+		}
+
+		function parse_paste_response(responseText, source, dest) {
+			try {
+				var data = JSON.parse(responseText);
+				if (typeof data.success === 'boolean') {
+					return {
+						success: data.success,
+						source: source,
+						destination: dest,
+						error: data.error,
+						data: data
+					};
+				}
+			} catch (e) { }
+
+			if (responseText === 'k' || responseText === 'k\r\n') {
+				return {
+					success: true,
+					source: source,
+					destination: dest,
+					error: null,
+					data: null
+				};
+			}
+
+			return {
+				success: false,
+				source: source,
+				destination: dest,
+				error: responseText,
+				data: null
+			};
+		}
+
+		var current_src = null;
+		var current_dst = null;
+
 		function paster() {
 			var t = f.shift();
 			if (!t) {
-				toast.ok(2, r.ccp ? L.fcp_ok : L.fp_ok);
-				treectl.goto();
-				r.tx(srcdir);
+				if (results.length > 0) {
+					show_paste_summary();
+				} else {
+					toast.ok(2, r.ccp ? L.fcp_ok : L.fp_ok);
+					treectl.goto();
+					r.tx(srcdir);
+				}
 				return;
 			}
 			if (!t.dst)
@@ -4866,6 +5065,8 @@ var fileman = (function () {
 				act = r.ccp ? '?copy=' : '?move=',
 				dst = get_evpath() + uricom_enc(t.dst);
 
+			current_src = t.src;
+			current_dst = dst;
 			abrt_key = randstr(9);
 
 			xhr.open('POST', t.src + act + dst + '&akey=' + abrt_key, true);
@@ -4875,11 +5076,20 @@ var fileman = (function () {
 		function paste_cb() {
 			if (this.status !== 201) {
 				var msg = unpre(this.responseText);
-				toast.err(9, (r.ccp ? L.fcp_err : L.fp_err) + msg);
+				results.push({
+					success: false,
+					source: current_src,
+					destination: current_dst,
+					error: msg
+				});
+				paster();
 				return;
 			}
 			if (r.sn != sn)
 				return modal.confirm('WARNING: the paste was aborted');
+
+			var result = parse_paste_response(this.responseText, current_src, current_dst);
+			results.push(result);
 
 			paster();
 		}
