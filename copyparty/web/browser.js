@@ -4526,7 +4526,9 @@ var fileman = (function () {
 
 			if (!f.length) {
 				toast.ok(2, 'rename OK');
-				treectl.goto();
+				if (typeof treectl !== 'undefined' && treectl.goto) {
+					treectl.goto();
+				}
 				return rn_cancel();
 			}
 
@@ -4581,7 +4583,9 @@ var fileman = (function () {
 				if (err !== 'xbd')
 					toast.ok(2, L.fd_ok);
 
-				treectl.goto();
+				if (typeof treectl !== 'undefined' && treectl.goto) {
+					treectl.goto();
+				}
 				return;
 			}
 			toast.show('inf r', 0, esc(L.fd_busy.format(vps.length + 1, vp)), 'r');
@@ -4851,7 +4855,9 @@ var fileman = (function () {
 			var t = f.shift();
 			if (!t) {
 				toast.ok(2, r.ccp ? L.fcp_ok : L.fp_ok);
-				treectl.goto();
+				if (typeof treectl !== 'undefined' && treectl.goto) {
+					treectl.goto();
+				}
 				r.tx(srcdir);
 				return;
 			}
