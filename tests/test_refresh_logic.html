@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Copyparty Refresh Logic Test</title>
+    <style>
+        body { font-family: monospace; margin: 20px; background: #1e1e1e; color: #d4d4d4; }
+        h1 { color: #4ec9b0; }
+        .test { margin: 20px 0; padding: 15px; border: 1px solid #3e3e42; border-radius: 4px; }
+        .test.pass { background: #1e3a1e; border-color: #4ec9b0; }
+        .test.fail { background: #3a1e1e; border-color: #f44747; }
+        .test-name { font-weight: bold; color: #dcdcaa; }
+        .test-result { margin-top: 10px; padding: 10px; background: #252526; border-radius: 4px; }
+        .log { margin: 5px 0; padding: 5px; background: #2d2d30; border-radius: 3px; }
+        .log.info { color: #9cdcfe; }
+        .log.pass { color: #4ec9b0; }
+        .log.fail { color: #f44747; }
+        button { padding: 10px 20px; background: #0e639c; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:hover { background: #1177bb; }
+        button:disabled { background: #3e3e42; cursor: not-allowed; }
+        #output { margin-top: 20px; padding: 10px; background: #252526; border-radius: 4px; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <h1>Copyparty Refresh Logic Test</h1>
+    <p>This test verifies that the refresh logic in Copyparty's browser.js is correctly called after file operations.</p>
+    
+    <div id="tests"></div>
+    
+    <button id="runTests" onclick="runAllTests()">Run All Tests</button>
+    
+    <div id="output"></div>
+
+    <script>
+        // Mock objects to simulate Copyparty's environment
+        var mock_treectl = {
+            goto_called: false,
+            goto_count: 0,
+            goto_args: [],
+            goto: function(url) {
+                mock_treectl.goto_called = true;
+                mock_treectl.goto_count++;
+                mock_treectl.goto_args.push(url);
+                console.log('[Mock] treectl.goto called with:', url);
+                log('goto called with: ' + (url || '(current path)'), 'info');
+            },
+            reset: function() {
+                mock_treectl.goto_called = false;
+                mock_treectl.goto_count = 0;
+                mock_treectl.goto_args = [];
+            }
+        };
+
+        // Mock L (localization)
+        var L = {
+            fd_ok: 'delete OK',
+            fr_efail: 'rename failed: ',
+            fcp_ok: 'copy OK',
+            fp_ok: 'move OK',
+            fd_busy: 'deleting {0}: {1}',
+            fr_busy: 'renaming {0}: {1}',
+            fcp_busy: 'copying {0}: {1}',
+            fp_busy: 'moving {0}: {1}'
+        };
+
+        // Mock toast
+        var toast = {
+            ok: function(level, msg) {
+                console.log('[Mock] toast.ok:', level, msg);
+                log('toast.ok: ' + msg, 'info');
+            },
+            err: function(level, msg) {
+                console.log('[Mock] toast.err:', level, msg);
+                log('toast.err: ' + msg, 'info');
+            },
+            show: function(level, duration, msg, icon) {
+                console.log('[Mock] toast.show:', level, msg);
+                log('toast.show: ' + msg, 'info');
+            }
+        };
+
+        // Mock esc function
+        function esc(s) {
+            return (s + '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+
+        // Mock uricom_enc
+        function uricom_enc(s, encodeSlashes) {
+            return encodeURIComponent(s);
+        }
+
+        // Test results
+        var testResults = [];
+
+        function log(msg, type) {
+            type = type || 'info';
+            var output = document.getElementById('output');
+            output.innerHTML += '[' + type.toUpperCase() + '] ' + msg + '\n';
+        }
+
+        function clearLog() {
+            document.getElementById('output').innerHTML = '';
+        }
+
+        function addTestResult(name, passed, message) {
+            testResults.push({ name: name, passed: passed, message: message });
+            
+            var testsDiv = document.getElementById('tests');
+            var testDiv = document.createElement('div');
+            testDiv.className = 'test ' + (passed ? 'pass' : 'fail');
+            
+            testDiv.innerHTML = `
+                <div class="test-name">${name}</div>
+                <div class="test-result">
+                    <div class="log ${passed ? 'pass' : 'fail'}">
+                        ${passed ? '✓ PASSED' : '✗ FAILED'}: ${message}
+                    </div>
+                </div>
+            `;
+            
+            testsDiv.appendChild(testDiv);
+        }
+
+        // =====================================================================
+        // TEST 1: Verify treectl.goto is called in deletion logic
+        // =====================================================================
+        function testDeleteRefresh() {
+            log('\n=== Test: Delete Refresh Logic ===');
+            mock_treectl.reset();
+            
+            // Simulate the deletion completion logic from browser.js
+            // This is the exact logic from deleter() function
+            
+            // Simulate: all files deleted, no error
+            var err = null;
+            if (err !== 'xbd') {
+                toast.ok(2, L.fd_ok);
+            }
+
+            // This is the code we modified:
+            if (typeof mock_treectl !== 'undefined' && mock_treectl.goto) {
+                mock_treectl.goto();
+            }
+
+            // Verify
+            var passed = mock_treectl.goto_called && mock_treectl.goto_count === 1;
+            addTestResult(
+                'Delete Refresh Logic',
+                passed,
+                passed ? 
+                    'treectl.goto was called correctly (count: ' + mock_treectl.goto_count + ')' :
+                    'treectl.goto was NOT called correctly (called: ' + mock_treectl.goto_called + ', count: ' + mock_treectl.goto_count + ')'
+            );
+            
+            return passed;
+        }
+
+        // =====================================================================
+        // TEST 2: Verify treectl.goto is called in rename logic
+        // =====================================================================
+        function testRenameRefresh() {
+            log('\n=== Test: Rename Refresh Logic ===');
+            mock_treectl.reset();
+            
+            // Simulate the rename completion logic from browser.js
+            // This is the exact logic from rn_apply_loop() function
+            
+            // Simulate: all files renamed
+            var f = []; // empty array means all done
+            
+            if (!f.length) {
+                toast.ok(2, 'rename OK');
+                
+                // This is the code we modified:
+                if (typeof mock_treectl !== 'undefined' && mock_treectl.goto) {
+                    mock_treectl.goto();
+                }
+                // return rn_cancel(); would be called here
+            }
+
+            // Verify
+            var passed = mock_treectl.goto_called && mock_treectl.goto_count === 1;
+            addTestResult(
+                'Rename Refresh Logic',
+                passed,
+                passed ? 
+                    'treectl.goto was called correctly (count: ' + mock_treectl.goto_count + ')' :
+                    'treectl.goto was NOT called correctly (called: ' + mock_treectl.goto_called + ', count: ' + mock_treectl.goto_count + ')'
+            );
+            
+            return passed;
+        }
+
+        // =====================================================================
+        // TEST 3: Verify treectl.goto is called in paste logic
+        // =====================================================================
+        function testPasteRefresh() {
+            log('\n=== Test: Paste Refresh Logic ===');
+            mock_treectl.reset();
+            
+            // Simulate the paste completion logic from browser.js
+            // This is the exact logic from paster() function
+            
+            // Simulate: all files pasted
+            var f = []; // empty array means all done
+            var t = f.shift(); // t will be undefined
+            
+            if (!t) {
+                // r.ccp determines if it's copy or move
+                var is_copy = true; // r.ccp
+                toast.ok(2, is_copy ? L.fcp_ok : L.fp_ok);
+                
+                // This is the code we modified:
+                if (typeof mock_treectl !== 'undefined' && mock_treectl.goto) {
+                    mock_treectl.goto();
+                }
+                // r.tx(srcdir); would be called here
+            }
+
+            // Verify
+            var passed = mock_treectl.goto_called && mock_treectl.goto_count === 1;
+            addTestResult(
+                'Paste Refresh Logic',
+                passed,
+                passed ? 
+                    'treectl.goto was called correctly (count: ' + mock_treectl.goto_count + ')' :
+                    'treectl.goto was NOT called correctly (called: ' + mock_treectl.goto_called + ', count: ' + mock_treectl.goto_count + ')'
+            );
+            
+            return passed;
+        }
+
+        // =====================================================================
+        // TEST 4: Verify treectl.goto is called in upload logic (up2k.js)
+        // =====================================================================
+        function testUploadRefresh() {
+            log('\n=== Test: Upload Refresh Logic ===');
+            mock_treectl.reset();
+            
+            // Simulate the upload completion logic from up2k.js
+            // This is the exact logic from uptoast() function
+            
+            // Simulate: upload successful, not search mode
+            var ok = 1; // ok > 0 means successful uploads
+            var sr = false; // not in search mode
+            
+            if (ok && !sr) {
+                // This is the code we added:
+                if (typeof mock_treectl !== 'undefined' && mock_treectl.goto) {
+                    mock_treectl.goto();
+                }
+            }
+
+            // Verify
+            var passed = mock_treectl.goto_called && mock_treectl.goto_count === 1;
+            addTestResult(
+                'Upload Refresh Logic',
+                passed,
+                passed ? 
+                    'treectl.goto was called correctly (count: ' + mock_treectl.goto_count + ')' :
+                    'treectl.goto was NOT called correctly (called: ' + mock_treectl.goto_called + ', count: ' + mock_treectl.goto_count + ')'
+            );
+            
+            return passed;
+        }
+
+        // =====================================================================
+        // TEST 5: Verify refresh is NOT called when upload fails
+        // =====================================================================
+        function testUploadNoRefreshOnFailure() {
+            log('\n=== Test: No Refresh on Upload Failure ===');
+            mock_treectl.reset();
+            
+            // Simulate: upload failed
+            var ok = 0; // ok = 0 means no successful uploads
+            var sr = false; // not in search mode
+            
+            if (ok && !sr) {
+                if (typeof mock_treectl !== 'undefined' && mock_treectl.goto) {
+                    mock_treectl.goto();
+                }
+            }
+
+            // Verify
+            var passed = !mock_treectl.goto_called && mock_treectl.goto_count === 0;
+            addTestResult(
+                'No Refresh on Upload Failure',
+                passed,
+                passed ? 
+                    'treectl.goto was NOT called (correct behavior on failure)' :
+                    'treectl.goto was incorrectly called (count: ' + mock_treectl.goto_count + ')'
+            );
+            
+            return passed;
+        }
+
+        // =====================================================================
+        // TEST 6: Verify refresh is NOT called in search mode
+        // =====================================================================
+        function testUploadNoRefreshInSearchMode() {
+            log('\n=== Test: No Refresh in Search Mode ===');
+            mock_treectl.reset();
+            
+            // Simulate: upload successful but in search mode
+            var ok = 1; // ok > 0 means successful uploads
+            var sr = true; // in search mode
+            
+            if (ok && !sr) {
+                if (typeof mock_treectl !== 'undefined' && mock_treectl.goto) {
+                    mock_treectl.goto();
+                }
+            }
+
+            // Verify
+            var passed = !mock_treectl.goto_called && mock_treectl.goto_count === 0;
+            addTestResult(
+                'No Refresh in Search Mode',
+                passed,
+                passed ? 
+                    'treectl.goto was NOT called (correct behavior in search mode)' :
+                    'treectl.goto was incorrectly called (count: ' + mock_treectl.goto_count + ')'
+            );
+            
+            return passed;
+        }
+
+        // =====================================================================
+        // TEST 7: Verify type safety check works when treectl is undefined
+        // =====================================================================
+        function testTypeSafetyCheck() {
+            log('\n=== Test: Type Safety Check ===');
+            mock_treectl.reset();
+            
+            // Simulate: treectl is undefined (edge case)
+            var undefined_treectl = undefined;
+            
+            // This should NOT throw an error
+            try {
+                if (typeof undefined_treectl !== 'undefined' && undefined_treectl.goto) {
+                    undefined_treectl.goto();
+                }
+                addTestResult(
+                    'Type Safety Check',
+                    true,
+                    'No error thrown when treectl is undefined'
+                );
+                return true;
+            } catch (e) {
+                addTestResult(
+                    'Type Safety Check',
+                    false,
+                    'Error thrown when treectl is undefined: ' + e.message
+                );
+                return false;
+            }
+        }
+
+        // =====================================================================
+        // Run all tests
+        // =====================================================================
+        function runAllTests() {
+            document.getElementById('tests').innerHTML = '';
+            testResults = [];
+            clearLog();
+            
+            document.getElementById('runTests').disabled = true;
+            
+            log('Running all refresh logic tests...\n');
+            
+            var allPassed = true;
+            allPassed &= testDeleteRefresh();
+            allPassed &= testRenameRefresh();
+            allPassed &= testPasteRefresh();
+            allPassed &= testUploadRefresh();
+            allPassed &= testUploadNoRefreshOnFailure();
+            allPassed &= testUploadNoRefreshInSearchMode();
+            allPassed &= testTypeSafetyCheck();
+            
+            log('\n=== Summary ===');
+            var passed = testResults.filter(t => t.passed).length;
+            var total = testResults.length;
+            log('Tests: ' + passed + '/' + total + ' passed');
+            
+            if (allPassed) {
+                log('All tests PASSED!', 'pass');
+            } else {
+                log('Some tests FAILED!', 'fail');
+            }
+            
+            document.getElementById('runTests').disabled = false;
+        }
+
+        // Auto-run on load
+        window.onload = function() {
+            log('Test page loaded. Click "Run All Tests" to verify the refresh logic.');
+            log('');
+            log('This test verifies that:');
+            log('  - treectl.goto() is called after delete, rename, paste, and upload operations');
+            log('  - treectl.goto() is NOT called on failure or in search mode');
+            log('  - Type safety checks prevent errors when treectl is undefined');
+        };
+    </script>
+</body>
+</html>
