@@ -4526,7 +4526,9 @@ var fileman = (function () {
 
 			if (!f.length) {
 				toast.ok(2, 'rename OK');
-				treectl.goto();
+				if (typeof treectl !== 'undefined' && treectl.refreshFileList) {
+					treectl.refreshFileList();
+				}
 				return rn_cancel();
 			}
 
@@ -4581,7 +4583,9 @@ var fileman = (function () {
 				if (err !== 'xbd')
 					toast.ok(2, L.fd_ok);
 
-				treectl.goto();
+				if (typeof treectl !== 'undefined' && treectl.refreshFileList) {
+					treectl.refreshFileList();
+				}
 				return;
 			}
 			toast.show('inf r', 0, esc(L.fd_busy.format(vps.length + 1, vp)), 'r');
@@ -4851,7 +4855,9 @@ var fileman = (function () {
 			var t = f.shift();
 			if (!t) {
 				toast.ok(2, r.ccp ? L.fcp_ok : L.fp_ok);
-				treectl.goto();
+				if (typeof treectl !== 'undefined' && treectl.refreshFileList) {
+					treectl.refreshFileList();
+				}
 				r.tx(srcdir);
 				return;
 			}
@@ -7185,6 +7191,16 @@ var treectl = (function () {
 
 		get_tree("", url, true);
 		r.reqls(url, push, back);
+	};
+
+	r.refreshFileList = function (inSearchMode) {
+		if (inSearchMode) {
+			console.log('refreshFileList: skipped in search mode');
+			return false;
+		}
+
+		r.goto();
+		return true;
 	};
 
 	function get_tree(top, dst, rst) {

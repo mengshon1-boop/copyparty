@@ -2012,6 +2012,12 @@ function up2k_init(subtle) {
                 xhr.overrideMimeType('Content-Type', ct);
             xhr.send('msg=upload-queue-empty;' + uricom_enc(f.name));
         }
+
+        if (ok) {
+            if (typeof treectl !== 'undefined' && treectl.refreshFileList) {
+                treectl.refreshFileList(sr);
+            }
+        }
     }
 
     function chill(t) {
