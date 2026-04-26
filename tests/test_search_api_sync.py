@@ -17,6 +17,16 @@ from tests import util as tu
 from tests.util import Cfg
 
 
+RCLONE_DELETE = """DELETE /%s HTTP/1.1
+Host: 127.0.0.1:3923
+User-Agent: rclone/v1.67.0
+PW: u1
+Referer: http://127.0.0.1:3923/
+Accept-Encoding: gzip
+
+"""
+
+
 class TestSearchApiSync(tu.TC):
     def __init__(self, *a, **ka):
         super(TestSearchApiSync, self).__init__(*a, **ka)
@@ -46,6 +56,13 @@ class TestSearchApiSync(tu.TC):
     def log(self, src, msg, c=0):
         print(msg)
 
+    def req(self, q):
+        h, b = q.split("\n\n", 1)
+        q = h.replace("\n", "\r\n") + "\r\n\r\n" + b
+        conn = self.conn.setbuf(q.encode("utf-8"))
+        HttpCli(conn).run()
+        return conn.s._reply.decode("utf-8").split("\r\n\r\n", 1)
+
     def cinit(self):
         if self.conn:
             self.fstab = self.conn.hsrv.hub.up2k.fstab
@@ -59,7 +76,7 @@ class TestSearchApiSync(tu.TC):
         self.u2idx = U2idx(self)
 
     def curl(self, url):
-        h = "GET /%s HTTP/1.1\r\nConnection: close\r\n\r\n"
+        h = "GET /%s HTTP/1.1\r\nPW: u1\r\nConnection: close\r\n\r\n"
         buf = (h % (url,)).encode("utf-8")
         HttpCli(self.conn.setbuf(buf)).run()
         resp = self.conn.s._reply.decode("utf-8").split("\r\n\r\n", 1)
@@ -71,7 +88,7 @@ class TestSearchApiSync(tu.TC):
         return sorted([h["rp"] for h in hits])
 
     def do_mv(self, src, dst):
-        hdr = "POST /%s?move=/%s HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        hdr = "POST /%s?move=/%s HTTP/1.1\r\nPW: u1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
         buf = (hdr % (src, dst)).encode("utf-8")
         print("MV [%s] => [%s]" % (src, dst))
         HttpCli(self.conn.setbuf(buf)).run()
@@ -81,22 +98,8 @@ class TestSearchApiSync(tu.TC):
         return ret
 
     def do_delete(self, path):
-        hdr = "POST /%s HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n"
-        body = json.dumps({"files": [path]})
-        buf = (hdr % ("?delete",)).encode("utf-8") + body.encode("utf-8")
         print("DELETE [%s]" % (path,))
-        HttpCli(self.conn.setbuf(buf)).run()
-        ret = self.conn.s._reply.decode("utf-8").split("\r\n\r\n", 1)
-        print("DELETE <-- ", ret[0][:100] if ret[0] else "")
-        return ret
-
-    def do_delete_v2(self, path):
-        hdr = "POST /?delete HTTP/1.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
-        body = json.dumps({"files": [path]})
-        buf = (hdr % (len(body))).encode("utf-8") + body.encode("utf-8")
-        print("DELETE [%s]" % (path,))
-        HttpCli(self.conn.setbuf(buf)).run()
-        ret = self.conn.s._reply.decode("utf-8").split("\r\n\r\n", 1)
+        ret = self.req(RCLONE_DELETE % (path,))
         print("DELETE <-- ", ret[0][:100] if ret[0] else "")
         return ret
 
@@ -119,7 +122,7 @@ class TestSearchApiSync(tu.TC):
         with open("docs/notes.txt", "wb") as f:
             f.write(b"test notes")
 
-        self.args = Cfg(v=["::A"], a=[], e2dsa=True)
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
         self.cinit()
 
         results = self.search_results("")
@@ -129,7 +132,8 @@ class TestSearchApiSync(tu.TC):
         for rp in results:
             self.assertTrue(self.check_file_accessible(rp), "File %s should be accessible" % rp)
 
-        os.remove("docs/report.txt")
+        h, b = self.do_delete("docs/report.txt")
+        self.assertStart("HTTP/1.1 200 OK\r", h)
 
         results = self.search_results("")
         self.assertIn("docs/notes.txt", results)
@@ -151,7 +155,7 @@ class TestSearchApiSync(tu.TC):
         with open("docs/oldname.txt", "wb") as f:
             f.write(b"test content")
 
-        self.args = Cfg(v=["::A"], a=[], e2dsa=True)
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
         self.cinit()
 
         results = self.search_results("")
@@ -184,7 +188,7 @@ class TestSearchApiSync(tu.TC):
         with open("src/file.txt", "wb") as f:
             f.write(b"test content")
 
-        self.args = Cfg(v=["::A"], a=[], e2dsa=True)
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
         self.cinit()
 
         results = self.search_results("")
@@ -218,7 +222,7 @@ class TestSearchApiSync(tu.TC):
         with open("docs/temporary_note.txt", "wb") as f:
             f.write(b"temporary content")
 
-        self.args = Cfg(v=["::A"], a=[], e2dsa=True)
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
         self.cinit()
 
         results = self.search_results("name like %report%")
@@ -227,7 +231,8 @@ class TestSearchApiSync(tu.TC):
         results = self.search_results("name like %note%")
         self.assertIn("docs/temporary_note.txt", results)
 
-        os.remove("docs/temporary_note.txt")
+        h, b = self.do_delete("docs/temporary_note.txt")
+        self.assertStart("HTTP/1.1 200 OK\r", h)
 
         results = self.search_results("name like %note%")
         self.assertNotIn("docs/temporary_note.txt", results)
@@ -251,7 +256,7 @@ class TestSearchApiSync(tu.TC):
         with open("files/another.txt", "wb") as f:
             f.write(b"another file")
 
-        self.args = Cfg(v=["::A"], a=[], e2dsa=True)
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
         self.cinit()
 
         results = self.search_results("")
@@ -262,7 +267,8 @@ class TestSearchApiSync(tu.TC):
             h, b = self.curl(rp)
             self.assertIn("200", h, "Search result path %s should return 200, got: %s" % (rp, h[:50]))
 
-        os.remove("files/accessible.txt")
+        h, b = self.do_delete("files/accessible.txt")
+        self.assertStart("HTTP/1.1 200 OK\r", h)
 
         results = self.search_results("")
         self.assertNotIn("files/accessible.txt", results)
@@ -284,7 +290,7 @@ class TestSearchApiSync(tu.TC):
         with open("old/sub/file2.txt", "wb") as f:
             f.write(b"content2")
 
-        self.args = Cfg(v=["::A"], a=[], e2dsa=True)
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
         self.cinit()
 
         results = self.search_results("")
@@ -304,3 +310,43 @@ class TestSearchApiSync(tu.TC):
 
         self.assertTrue(self.check_file_accessible("new/file1.txt"))
         self.assertTrue(self.check_file_accessible("new/sub/file2.txt"))
+
+    def test_api_delete_multiple_files_search_removes_all(self):
+        if PY2:
+            raise unittest.SkipTest()
+
+        td = os.path.join(self.td, "vfs")
+        os.mkdir(td)
+        os.chdir(td)
+
+        os.makedirs("docs/sub")
+        with open("docs/file1.txt", "wb") as f:
+            f.write(b"content1")
+        with open("docs/sub/file2.txt", "wb") as f:
+            f.write(b"content2")
+        with open("docs/keep.txt", "wb") as f:
+            f.write(b"keep this")
+
+        self.args = Cfg(v=["::A"], a=["u1:u1"], e2dsa=True)
+        self.cinit()
+
+        results = self.search_results("")
+        self.assertIn("docs/file1.txt", results)
+        self.assertIn("docs/sub/file2.txt", results)
+        self.assertIn("docs/keep.txt", results)
+
+        for rp in results:
+            self.assertTrue(self.check_file_accessible(rp), "File %s should be accessible" % rp)
+
+        h, b = self.do_delete("docs/file1.txt")
+        self.assertStart("HTTP/1.1 200 OK\r", h)
+
+        h, b = self.do_delete("docs/sub/file2.txt")
+        self.assertStart("HTTP/1.1 200 OK\r", h)
+
+        results = self.search_results("")
+        self.assertNotIn("docs/file1.txt", results)
+        self.assertNotIn("docs/sub/file2.txt", results)
+        self.assertIn("docs/keep.txt", results)
+
+        self.assertTrue(self.check_file_accessible("docs/keep.txt"))
