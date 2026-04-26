@@ -4636,10 +4636,14 @@ var fileman = (function () {
 			try {
 				var data = JSON.parse(responseText);
 				if (typeof data.success === 'boolean') {
+					var err = data.error;
+					if (err === undefined && data.items && data.items.length === 1) {
+						err = data.items[0].error;
+					}
 					return {
 						success: data.success,
 						path: current_vp,
-						error: data.error,
+						error: err,
 						data: data
 					};
 				}
